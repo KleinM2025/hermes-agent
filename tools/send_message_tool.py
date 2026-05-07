@@ -217,6 +217,7 @@ def _handle_send(args):
         return tool_error(f"Unknown platform: {platform_name}")
 
     pconfig = config.platforms.get(platform)
+
     if not pconfig or not pconfig.enabled:
         # Weixin can be configured purely via .env; synthesize a pconfig so
         # send_message and cron delivery work without a gateway.yaml entry.
@@ -573,6 +574,23 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             last_result = result
         return last_result
 
+    # --- Feishu: use the native adapter helper when media is present ---
+    if platform == Platform.FEISHU and media_files:
+        last_result = None
+        for i, chunk in enumerate(chunks):
+            is_last = (i == len(chunks) - 1)
+            result = await _send_feishu(
+                pconfig,
+                chat_id,
+                chunk,
+                media_files=media_files if is_last else [],
+                thread_id=thread_id,
+            )
+            if isinstance(result, dict) and result.get("error"):
+                return result
+            last_result = result
+        return last_result
+
     # --- Yuanbao: native media attachment support via running gateway adapter ---
     if platform == Platform.YUANBAO and media_files:
         last_result = None
@@ -592,7 +610,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files and not message.strip():
         return {
             "error": (
-                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal and yuanbao; "
+                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao and feishu; "
                 f"target {platform.value} had only media attachments"
             )
         }
@@ -600,7 +618,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files:
         warning = (
             f"MEDIA attachments were omitted for {platform.value}; "
-            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal and yuanbao"
+            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao and feishu"
         )
 
     last_result = None
@@ -1592,16 +1610,17 @@ async def _send_feishu(pconfig, chat_id, message, media_files=None, thread_id=No
 
     try:
         adapter = FeishuAdapter(pconfig)
-        domain_name = getattr(adapter, "_domain_name", "feishu")
-        domain = FEISHU_DOMAIN if domain_name != "lark" else LARK_DOMAIN
-        adapter._client = adapter._build_lark_client(domain)
+        platform_label = "lark" if adapter._domain_name == "lark" else "feishu"
+        adapter._client = adapter._build_lark_client(
+            FEISHU_DOMAIN if adapter._domain_name != "lark" else LARK_DOMAIN
+        )
         metadata = {"thread_id": thread_id} if thread_id else None
 
         last_result = None
         if message.strip():
             last_result = await adapter.send(chat_id, message, metadata=metadata)
             if not last_result.success:
-                return _error(f"Feishu send failed: {last_result.error}")
+                return _error(f"{platform_label.capitalize()} send failed: {last_result.error}")
 
         for media_path, is_voice in media_files:
             if not os.path.exists(media_path):
@@ -1620,14 +1639,14 @@ async def _send_feishu(pconfig, chat_id, message, media_files=None, thread_id=No
                 last_result = await adapter.send_document(chat_id, media_path, metadata=metadata)
 
             if not last_result.success:
-                return _error(f"Feishu media send failed: {last_result.error}")
+                return _error(f"{platform_label.capitalize()} media send failed: {last_result.error}")
 
         if last_result is None:
             return {"error": "No deliverable text or media remained after processing MEDIA tags"}
 
         return {
             "success": True,
-            "platform": "feishu",
+            "platform": platform_label,
             "chat_id": chat_id,
             "message_id": last_result.message_id,
         }
